@@ -11,6 +11,7 @@ using System.Numerics;
 using Remora.MSDFGen.Extensions;
 using Remora.MSDFGen.Graphics;
 using Remora.MSDFGen.Utility;
+using System.Threading.Tasks;
 
 namespace Remora.MSDFGen;
 
@@ -151,10 +152,15 @@ public static class MSDF
     {
         var contourCount = shape.Contours.Count;
         var windings = new int[contourCount];
+        var edges = new BoundedEdge[contourCount][];
 
         for (var i = 0; i < shape.Contours.Count; i++)
         {
             windings[i] = shape.Contours[i].Winding;
+            var contourEdges = shape.Contours[i].Edges;
+            edges[i] = new BoundedEdge[contourEdges.Count];
+            for (var j = 0; j < contourEdges.Count; j++)
+                edges[i][j] = new BoundedEdge(contourEdges[j]);
         }
 
         var horizontalStart = Math.Min(Math.Max(0, region.Left), output.Width);
@@ -162,17 +168,100 @@ public static class MSDF
         var horizontalEnd = Math.Min(Math.Max(0, region.Right), output.Width);
         var verticalEnd = Math.Min(Math.Max(0, region.Bottom), output.Height);
 
-        var contourSignedDistance = new MultiDistance[contourCount];
-
-        for (var y = verticalStart; y < verticalEnd; y++)
-        {
-            var row = shape.InverseYAxis ? verticalEnd - (y - verticalStart) - 1 : y;
-            for (var x = horizontalStart; x < horizontalEnd; x++)
+        // All contours still participate in winding and pseudo-distance selection.
+        // Bounds only reject individual edges that cannot win any of their channels.
+        // The contour scratch array is private to each worker.
+        Parallel.For
+        (
+            verticalStart, verticalEnd,
+            () => new Scratch(contourCount),
+            (y, _, scratch) =>
             {
-                var p = (new Vector2(x, y) - region.Location.ToVector() - translate) / scale;
-                output[x, row] = converter(EvaluateMSDF(shape, windings, contourSignedDistance, p, range));
+                var row = shape.InverseYAxis ? verticalEnd - (y - verticalStart) - 1 : y;
+                for (var x = horizontalStart; x < horizontalEnd; x++)
+                {
+                    var p = (new Vector2(x, y) - region.Location.ToVector() - translate) / scale;
+                    output[x, row] = converter(EvaluateMSDF(edges, windings, scratch, p, range));
+                }
+
+                return scratch;
+            },
+            _ => { }
+        );
+    }
+
+    private readonly struct BoundedEdge
+    {
+        public readonly EdgeSegment Edge;
+        private readonly double _left, _bottom, _right, _top;
+
+        public BoundedEdge(EdgeSegment edge)
+        {
+            Edge = edge;
+            var type = edge.GetType();
+            if (type != typeof(LinearSegment) && type != typeof(QuadraticSegment) && type != typeof(CubicSegment))
+            {
+                // Custom segment implementations need not lie in a Bezier control hull.
+                _left = _bottom = double.NegativeInfinity;
+                _right = _top = double.PositiveInfinity;
+                return;
             }
+
+            var start = edge.GetPoint(0);
+            var end = edge.GetPoint(1);
+            var startDirection = edge.GetDirection(0);
+            var endDirection = edge.GetDirection(1);
+            // These are the Bezier control points. Cubic's zero-tangent fallback
+            // replaces a coincident control point with another point in the hull.
+            double x1 = (double)start.X + startDirection.X;
+            double y1 = (double)start.Y + startDirection.Y;
+            double x2 = (double)end.X - endDirection.X;
+            double y2 = (double)end.Y - endDirection.Y;
+            double left = Math.Min(Math.Min(start.X, end.X), Math.Min(x1, x2));
+            double right = Math.Max(Math.Max(start.X, end.X), Math.Max(x1, x2));
+            double bottom = Math.Min(Math.Min(start.Y, end.Y), Math.Min(y1, y2));
+            double top = Math.Max(Math.Max(start.Y, end.Y), Math.Max(y1, y2));
+            // Distance evaluation uses float vector arithmetic, including an expanded
+            // polynomial for quadratics. Allow for its rounding and cancellation.
+            var magnitude = Math.Max(Math.Max(Math.Abs(left), Math.Abs(right)),
+                                     Math.Max(Math.Abs(bottom), Math.Abs(top)));
+            var margin = 1e-4 * (1 + magnitude);
+            _left = left - margin;
+            _right = right + margin;
+            _bottom = bottom - margin;
+            _top = top + margin;
         }
+
+        public bool CannotImprove(Vector2 p, double distance)
+        {
+            // Use an axis lower bound (and strict comparison for distance ties).
+            // The extra allowance covers float subtraction/length rounding at p.
+            var limit = distance + 1e-4 * (1 + Math.Max(Math.Abs((double)p.X), Math.Abs((double)p.Y)));
+            return p.X < _left - limit || p.X > _right + limit ||
+                   p.Y < _bottom - limit || p.Y > _top + limit;
+        }
+    }
+
+    private sealed class Scratch
+    {
+        public readonly MultiDistance[] Distances;
+        public readonly EdgePoint[] Red, Green, Blue;
+
+        public Scratch(int count)
+        {
+            Distances = new MultiDistance[count];
+            Red = new EdgePoint[count];
+            Green = new EdgePoint[count];
+            Blue = new EdgePoint[count];
+        }
+    }
+
+    private static EdgePoint Seed(EdgeSegment edge, Vector2 p)
+    {
+        if (edge == null)
+            return new EdgePoint { MinDistance = SignedDistance.Infinite };
+        var distance = edge.GetSignedDistance(p, out var param);
+        return new EdgePoint { MinDistance = distance, NearEdge = edge, NearParam = param };
     }
 
     private struct EdgePoint
@@ -182,8 +271,9 @@ public static class MSDF
         public double NearParam;
     }
 
-    private static Color3 EvaluateMSDF(Shape shape, int[] windings, MultiDistance[] contourSignedDistance, Vector2 p, double range)
+    private static Color3 EvaluateMSDF(BoundedEdge[][] edges, int[] windings, Scratch scratch, Vector2 p, double range)
     {
+        var contourSignedDistance = scratch.Distances;
         var contourCount = contourSignedDistance.Length;
         p += new Vector2(0.5f, 0.5f);
 
@@ -207,7 +297,12 @@ public static class MSDF
 
         for (var i = 0; i < contourCount; i++)
         {
-            var contour = shape.Contours[i];
+            // Previous-pixel winners give upper bounds before the first edge is
+            // visited. They are only bounds: selection still runs in original order.
+            var seedR = Seed(scratch.Red[i].NearEdge, p);
+            var seedG = scratch.Green[i].NearEdge == seedR.NearEdge ? seedR : Seed(scratch.Green[i].NearEdge, p);
+            var seedB = scratch.Blue[i].NearEdge == seedR.NearEdge ? seedR :
+                scratch.Blue[i].NearEdge == seedG.NearEdge ? seedG : Seed(scratch.Blue[i].NearEdge, p);
             var r = new EdgePoint
             {
                 MinDistance = new SignedDistance(-1e240, 1)
@@ -221,9 +316,28 @@ public static class MSDF
                 MinDistance = new SignedDistance(-1e240, 1)
             };
 
-            foreach (var edge in contour.Edges)
+            foreach (var bounded in edges[i])
             {
-                var distance = edge.GetSignedDistance(p, out var param);
+                var edge = bounded.Edge;
+                var limit = 0d;
+                if ((edge.Color & EdgeColor.Red) != 0)
+                    limit = Math.Max(limit, Math.Min(Math.Abs(r.MinDistance.Distance), Math.Abs(seedR.MinDistance.Distance)));
+                if ((edge.Color & EdgeColor.Green) != 0)
+                    limit = Math.Max(limit, Math.Min(Math.Abs(g.MinDistance.Distance), Math.Abs(seedG.MinDistance.Distance)));
+                if ((edge.Color & EdgeColor.Blue) != 0)
+                    limit = Math.Max(limit, Math.Min(Math.Abs(b.MinDistance.Distance), Math.Abs(seedB.MinDistance.Distance)));
+                if (bounded.CannotImprove(p, limit))
+                    continue;
+                SignedDistance distance;
+                double param;
+                if (edge == seedR.NearEdge)
+                    (distance, param) = (seedR.MinDistance, seedR.NearParam);
+                else if (edge == seedG.NearEdge)
+                    (distance, param) = (seedG.MinDistance, seedG.NearParam);
+                else if (edge == seedB.NearEdge)
+                    (distance, param) = (seedB.MinDistance, seedB.NearParam);
+                else
+                    distance = edge.GetSignedDistance(p, out param);
                 if ((edge.Color & EdgeColor.Red) == EdgeColor.Red && distance < r.MinDistance)
                 {
                     r.MinDistance = distance;
@@ -247,6 +361,9 @@ public static class MSDF
                 b.NearEdge = edge;
                 b.NearParam = param;
             }
+            scratch.Red[i] = r;
+            scratch.Green[i] = g;
+            scratch.Blue[i] = b;
 
             if (r.MinDistance < sr.MinDistance)
             {

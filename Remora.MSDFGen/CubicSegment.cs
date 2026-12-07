@@ -52,7 +52,7 @@ public class CubicSegment : SplineSegment
             Vector2.Lerp
             (
                 Vector2.Lerp(_start, _p1, (float)normalizedEdgeDistance),
-                _p1,
+                p12,
                 (float)normalizedEdgeDistance
             ),
             Vector2.Lerp
@@ -82,8 +82,8 @@ public class CubicSegment : SplineSegment
 
         return normalizedEdgeDistance switch
         {
-            0 => _p2 - _start,
-            1 => _end - _p1,
+            0 => _p2 != _start ? _p2 - _start : _end - _start,
+            1 => _end != _p1 ? _end - _p1 : _end - _start,
             _ => tangent
         };
     }
@@ -97,6 +97,11 @@ public class CubicSegment : SplineSegment
         var @as = _end - _p2 - (_p2 - _p1) - br;
 
         var startDirection = GetDirection(0);
+        if (startDirection == Vector2.Zero && _end == _start && _p1 == _start && _p2 == _start)
+        {
+            normalizedEdgeDistance = 0;
+            return new SignedDistance(qa.Length(), 0);
+        }
         double minDistance = NonZeroSign(startDirection.Cross(qa)) * qa.Length();
         normalizedEdgeDistance = -Vector2.Dot(qa, startDirection) / Vector2.Dot(startDirection, startDirection);
 
@@ -130,12 +135,13 @@ public class CubicSegment : SplineSegment
                     break;
                 }
 
-                var d1 = (3 * @as * (float)(normalizedEdgeDistance * normalizedEdgeDistance)) +
-                         (6 * br * (float)normalizedEdgeDistance) + (3 * ab);
-
-                var d2 = (6 * @as * (float)normalizedEdgeDistance) + (6 * br);
-                t -= Vector2.Dot(qpt, d1) / (Vector2.Dot(d1, d1) + Vector2.Dot(qpt, d2));
-                if (normalizedEdgeDistance is < 0 or > 1)
+                var d1 = (3 * @as * (float)(t * t)) + (6 * br * (float)t) + (3 * ab);
+                var d2 = (6 * @as * (float)t) + (6 * br);
+                double denominator = Vector2.Dot(d1, d1) + Vector2.Dot(qpt, d2);
+                if (Math.Abs(denominator) < 1e-20)
+                    break;
+                t -= Vector2.Dot(qpt, d1) / denominator;
+                if (!double.IsFinite(t) || t < 0 || t > 1)
                 {
                     break;
                 }
