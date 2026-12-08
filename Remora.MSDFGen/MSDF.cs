@@ -139,6 +139,24 @@ public static class MSDF
         Vector2 translate
     ) => GenerateMSDF(output, c => c.ToColor(), shape, region, range, scale, translate);
 
+    /// <summary>
+    /// Generates a field using the shared contour selector when contours do not overlap.
+    /// Set <paramref name="useCache"/> to false to evaluate every edge at every pixel.
+    /// </summary>
+    public static void GenerateMSDF(Pixmap<Color3> output, Shape shape, Rectangle region, double range,
+        Vector2 scale, Vector2 translate, bool nonOverlapping, bool useCache = true) =>
+        GenerateMSDF(output, c => c, shape, region, range, scale, translate, nonOverlapping, useCache);
+
+    /// <inheritdoc cref="GenerateMSDF(Pixmap{Color3}, Shape, Rectangle, double, Vector2, Vector2, bool, bool)"/>
+    public static void GenerateMSDF(Pixmap<Color3b> output, Shape shape, Rectangle region, double range,
+        Vector2 scale, Vector2 translate, bool nonOverlapping, bool useCache = true) =>
+        GenerateMSDF(output, c => new Color3b(c), shape, region, range, scale, translate, nonOverlapping, useCache);
+
+    /// <inheritdoc cref="GenerateMSDF(Pixmap{Color3}, Shape, Rectangle, double, Vector2, Vector2, bool, bool)"/>
+    public static void GenerateMSDF(Pixmap<Color> output, Shape shape, Rectangle region, double range,
+        Vector2 scale, Vector2 translate, bool nonOverlapping, bool useCache = true) =>
+        GenerateMSDF(output, c => c.ToColor(), shape, region, range, scale, translate, nonOverlapping, useCache);
+
     private static void GenerateMSDF<TPixel>
     (
         Pixmap<TPixel> output,
@@ -147,332 +165,344 @@ public static class MSDF
         Rectangle region,
         double range,
         Vector2 scale,
-        Vector2 translate
+        Vector2 translate,
+        bool nonOverlapping = false,
+        bool useCache = true
     ) where TPixel : struct
     {
-        var contourCount = shape.Contours.Count;
-        var windings = new int[contourCount];
-        var edges = new BoundedEdge[contourCount][];
-
-        for (var i = 0; i < shape.Contours.Count; i++)
+        var contours = new EdgeData[shape.Contours.Count][];
+        var windings = new int[contours.Length];
+        for (var i = 0; i < contours.Length; i++)
         {
+            var edges = shape.Contours[i].Edges;
+            contours[i] = new EdgeData[edges.Count];
+            for (var j = 0; j < edges.Count; j++)
+                contours[i][j] = new EdgeData(edges[(j + edges.Count - 1) % edges.Count],
+                    edges[j], edges[(j + 1) % edges.Count]);
             windings[i] = shape.Contours[i].Winding;
-            var contourEdges = shape.Contours[i].Edges;
-            edges[i] = new BoundedEdge[contourEdges.Count];
-            for (var j = 0; j < contourEdges.Count; j++)
-                edges[i][j] = new BoundedEdge(contourEdges[j]);
         }
 
         var horizontalStart = Math.Min(Math.Max(0, region.Left), output.Width);
         var verticalStart = Math.Min(Math.Max(0, region.Top), output.Height);
         var horizontalEnd = Math.Min(Math.Max(0, region.Right), output.Width);
         var verticalEnd = Math.Min(Math.Max(0, region.Bottom), output.Height);
-
-        // All contours still participate in winding and pseudo-distance selection.
-        // Bounds only reject individual edges that cannot win any of their channels.
-        // The contour scratch array is private to each worker.
-        Parallel.For
-        (
-            verticalStart, verticalEnd,
-            () => new Scratch(contourCount),
+        Parallel.For(verticalStart, verticalEnd,
+            () => new Scratch(contours, nonOverlapping),
             (y, _, scratch) =>
             {
                 var row = shape.InverseYAxis ? verticalEnd - (y - verticalStart) - 1 : y;
-                for (var x = horizontalStart; x < horizontalEnd; x++)
+                var reverse = scratch.Reverse;
+                scratch.Reverse = !reverse;
+                for (var n = 0; n < horizontalEnd - horizontalStart; n++)
                 {
+                    var x = reverse ? horizontalEnd - 1 - n : horizontalStart + n;
                     var p = (new Vector2(x, y) - region.Location.ToVector() - translate) / scale;
-                    output[x, row] = converter(EvaluateMSDF(edges, windings, scratch, p, range));
+                    p += new Vector2(0.5f, 0.5f);
+                    var distance = EvaluateMSDF(contours, windings, scratch, p, nonOverlapping, useCache);
+                    output[x, row] = converter(new Color3((float)(distance.R / range) + 0.5f,
+                        (float)(distance.G / range) + 0.5f, (float)(distance.B / range) + 0.5f));
                 }
-
                 return scratch;
-            },
-            _ => { }
-        );
+            }, _ => { });
     }
 
-    private readonly struct BoundedEdge
+    // Port of msdfgen's MultiDistanceSelector and OverlappingContourCombiner.
+    // Cache entries are per worker and per edge, never shared across pixels or workers.
+    private struct EdgeCache
     {
-        public readonly EdgeSegment Edge;
-        private readonly double _left, _bottom, _right, _top;
+        public Vector2 Point;
+        public double AbsDistance, ADomain, BDomain, APerpendicular, BPerpendicular;
+        public bool Valid;
+    }
 
-        public BoundedEdge(EdgeSegment edge)
+    // Built-in segments are immutable during generation. Cache the endpoint and corner geometry
+    // once rather than evaluating four directions and four normalizations for each relevant pixel.
+    // Custom segments retain the original virtual calls because their behavior is not known here.
+    private readonly struct EdgeData
+    {
+        public readonly EdgeSegment Prev, Edge, Next;
+        public readonly bool BuiltIn, StaticCorner;
+        public readonly Vector2 Start, End, StartDirection, EndDirection, StartBisector, EndBisector;
+
+        private static bool IsBuiltIn(EdgeSegment edge)
         {
-            Edge = edge;
             var type = edge.GetType();
-            if (type != typeof(LinearSegment) && type != typeof(QuadraticSegment) && type != typeof(CubicSegment))
+            return type == typeof(LinearSegment) || type == typeof(QuadraticSegment) || type == typeof(CubicSegment);
+        }
+
+        public EdgeData(EdgeSegment prev, EdgeSegment edge, EdgeSegment next)
+        {
+            Prev = prev; Edge = edge; Next = next;
+            BuiltIn = IsBuiltIn(edge);
+            StaticCorner = BuiltIn && IsBuiltIn(prev) && IsBuiltIn(next);
+            Start = End = StartDirection = EndDirection = StartBisector = EndBisector = default;
+            if (!StaticCorner) return;
+            Start = edge.GetPoint(0);
+            End = edge.GetPoint(1);
+            StartDirection = Normalize(edge.GetDirection(0));
+            EndDirection = Normalize(edge.GetDirection(1));
+            StartBisector = Normalize(Normalize(prev.GetDirection(1)) + StartDirection);
+            EndBisector = Normalize(EndDirection + Normalize(next.GetDirection(0)));
+        }
+    }
+
+    private struct ChannelSelector
+    {
+        public SignedDistance TrueDistance;
+        public double Negative, Positive;
+        public EdgeSegment NearEdge;
+        public double NearParam;
+
+        public void Reset(double delta)
+        {
+            TrueDistance.Distance += (TrueDistance.Distance < 0 ? -delta : delta);
+            Negative = -Math.Abs(TrueDistance.Distance);
+            Positive = Math.Abs(TrueDistance.Distance);
+            NearEdge = null;
+            NearParam = 0;
+        }
+
+        public bool Relevant(in EdgeCache cache, double delta)
+        {
+            return cache.AbsDistance - delta <= Math.Abs(TrueDistance.Distance) ||
+                Math.Abs(cache.ADomain) < delta || Math.Abs(cache.BDomain) < delta ||
+                (cache.ADomain > 0 && (cache.APerpendicular < 0
+                    ? cache.APerpendicular + delta >= Negative : cache.APerpendicular - delta <= Positive)) ||
+                (cache.BDomain > 0 && (cache.BPerpendicular < 0
+                    ? cache.BPerpendicular + delta >= Negative : cache.BPerpendicular - delta <= Positive));
+        }
+
+        public void AddTrue(EdgeSegment edge, SignedDistance distance, double param)
+        {
+            if (distance < TrueDistance)
             {
-                // Custom segment implementations need not lie in a Bezier control hull.
-                _left = _bottom = double.NegativeInfinity;
-                _right = _top = double.PositiveInfinity;
-                return;
+                TrueDistance = distance;
+                NearEdge = edge;
+                NearParam = param;
+            }
+        }
+
+        public void AddPerpendicular(double distance)
+        {
+            if (distance <= 0 && distance > Negative) Negative = distance;
+            if (distance >= 0 && distance < Positive) Positive = distance;
+        }
+
+        public void Merge(in ChannelSelector other)
+        {
+            if (other.TrueDistance < TrueDistance)
+            {
+                TrueDistance = other.TrueDistance;
+                NearEdge = other.NearEdge;
+                NearParam = other.NearParam;
+            }
+            Negative = Math.Max(Negative, other.Negative);
+            Positive = Math.Min(Positive, other.Positive);
+        }
+
+        public double Distance(Vector2 p)
+        {
+            var result = TrueDistance.Distance < 0 ? Negative : Positive;
+            if (NearEdge != null)
+            {
+                var d = TrueDistance;
+                NearEdge.DistanceToPseudoDistance(ref d, p, NearParam);
+                if (Math.Abs(d.Distance) < Math.Abs(result)) result = d.Distance;
+            }
+            return result;
+        }
+    }
+
+    private struct Selector
+    {
+        public ChannelSelector R, G, B;
+        public Vector2 Point;
+
+        public static Selector Create()
+        {
+            var result = new Selector();
+            result.R.TrueDistance = result.G.TrueDistance = result.B.TrueDistance = SignedDistance.Infinite;
+            return result;
+        }
+
+        public void Reset(Vector2 p)
+        {
+            var delta = 1.001 * (p - Point).Length();
+            R.Reset(delta);
+            G.Reset(delta);
+            B.Reset(delta);
+            Point = p;
+        }
+
+        public void Add(ref EdgeCache cache, in EdgeData data, bool useCache)
+        {
+            var edge = data.Edge;
+            var color = edge.Color;
+            if (color == EdgeColor.Black) return;
+            if (useCache && data.BuiltIn && cache.Valid)
+            {
+                var delta = 1.001 * (Point - cache.Point).Length();
+                if (((color & EdgeColor.Red) == 0 || !R.Relevant(cache, delta)) &&
+                    ((color & EdgeColor.Green) == 0 || !G.Relevant(cache, delta)) &&
+                    ((color & EdgeColor.Blue) == 0 || !B.Relevant(cache, delta))) return;
             }
 
-            var start = edge.GetPoint(0);
-            var end = edge.GetPoint(1);
-            var startDirection = edge.GetDirection(0);
-            var endDirection = edge.GetDirection(1);
-            // These are the Bezier control points. Cubic's zero-tangent fallback
-            // replaces a coincident control point with another point in the hull.
-            double x1 = (double)start.X + startDirection.X;
-            double y1 = (double)start.Y + startDirection.Y;
-            double x2 = (double)end.X - endDirection.X;
-            double y2 = (double)end.Y - endDirection.Y;
-            double left = Math.Min(Math.Min(start.X, end.X), Math.Min(x1, x2));
-            double right = Math.Max(Math.Max(start.X, end.X), Math.Max(x1, x2));
-            double bottom = Math.Min(Math.Min(start.Y, end.Y), Math.Min(y1, y2));
-            double top = Math.Max(Math.Max(start.Y, end.Y), Math.Max(y1, y2));
-            // Distance evaluation uses float vector arithmetic, including an expanded
-            // polynomial for quadratics. Allow for its rounding and cancellation.
-            var magnitude = Math.Max(Math.Max(Math.Abs(left), Math.Abs(right)),
-                                     Math.Max(Math.Abs(bottom), Math.Abs(top)));
-            var margin = 1e-4 * (1 + magnitude);
-            _left = left - margin;
-            _right = right + margin;
-            _bottom = bottom - margin;
-            _top = top + margin;
+            var distance = edge.GetSignedDistance(Point, out var param);
+            if ((color & EdgeColor.Red) != 0) R.AddTrue(edge, distance, param);
+            if ((color & EdgeColor.Green) != 0) G.AddTrue(edge, distance, param);
+            if ((color & EdgeColor.Blue) != 0) B.AddTrue(edge, distance, param);
+            cache.Point = Point;
+            cache.AbsDistance = Math.Abs(distance.Distance);
+            cache.Valid = true;
+
+            var ap = Point - (data.StaticCorner ? data.Start : edge.GetPoint(0));
+            var bp = Point - (data.StaticCorner ? data.End : edge.GetPoint(1));
+            var aDir = data.StaticCorner ? data.StartDirection : Normalize(edge.GetDirection(0));
+            var bDir = data.StaticCorner ? data.EndDirection : Normalize(edge.GetDirection(1));
+            var aBisector = data.StaticCorner ? data.StartBisector : Normalize(Normalize(data.Prev.GetDirection(1)) + aDir);
+            var bBisector = data.StaticCorner ? data.EndBisector : Normalize(bDir + Normalize(data.Next.GetDirection(0)));
+            var ad = Vector2.Dot(ap, aBisector);
+            var bd = -Vector2.Dot(bp, bBisector);
+            if (ad > 0)
+            {
+                var pd = distance.Distance;
+                if (Perpendicular(ref pd, ap, -aDir))
+                {
+                    pd = -pd;
+                    AddPerpendicular(color, pd);
+                }
+                cache.APerpendicular = pd;
+            }
+            if (bd > 0)
+            {
+                var pd = distance.Distance;
+                if (Perpendicular(ref pd, bp, bDir)) AddPerpendicular(color, pd);
+                cache.BPerpendicular = pd;
+            }
+            cache.ADomain = ad;
+            cache.BDomain = bd;
         }
 
-        public bool CannotImprove(Vector2 p, double distance)
+        private void AddPerpendicular(EdgeColor color, double distance)
         {
-            // Use an axis lower bound (and strict comparison for distance ties).
-            // The extra allowance covers float subtraction/length rounding at p.
-            var limit = distance + 1e-4 * (1 + Math.Max(Math.Abs((double)p.X), Math.Abs((double)p.Y)));
-            return p.X < _left - limit || p.X > _right + limit ||
-                   p.Y < _bottom - limit || p.Y > _top + limit;
+            if ((color & EdgeColor.Red) != 0) R.AddPerpendicular(distance);
+            if ((color & EdgeColor.Green) != 0) G.AddPerpendicular(distance);
+            if ((color & EdgeColor.Blue) != 0) B.AddPerpendicular(distance);
         }
+
+        public void Merge(in Selector other)
+        {
+            R.Merge(other.R);
+            G.Merge(other.G);
+            B.Merge(other.B);
+        }
+
+        public MultiDistance Distance()
+        {
+            var r = R.Distance(Point);
+            var g = G.Distance(Point);
+            var b = B.Distance(Point);
+            return new MultiDistance { R = r, G = g, B = b, Median = ExtraMath.Median(r, g, b) };
+        }
+    }
+
+    private static Vector2 Normalize(Vector2 v) => v.LengthSquared() > 0 ? Vector2.Normalize(v) : Vector2.Zero;
+
+    private static bool Perpendicular(ref double distance, Vector2 ep, Vector2 direction)
+    {
+        if (Vector2.Dot(ep, direction) <= 0) return false;
+        var perpendicular = ep.Cross(direction);
+        if (Math.Abs(perpendicular) >= Math.Abs(distance)) return false;
+        distance = perpendicular;
+        return true;
     }
 
     private sealed class Scratch
     {
+        public readonly Selector[] Selectors;
+        public readonly EdgeCache[][] Caches;
         public readonly MultiDistance[] Distances;
-        public readonly EdgePoint[] Red, Green, Blue;
+        public bool Reverse;
+        public readonly bool[] HasCustomEdge;
 
-        public Scratch(int count)
+        public Scratch(EdgeData[][] contours, bool nonOverlapping)
         {
-            Distances = new MultiDistance[count];
-            Red = new EdgePoint[count];
-            Green = new EdgePoint[count];
-            Blue = new EdgePoint[count];
+            Selectors = new Selector[nonOverlapping ? 1 : contours.Length];
+            HasCustomEdge = new bool[Selectors.Length];
+            for (var i = 0; i < contours.Length; i++)
+                foreach (var edge in contours[i])
+                {
+                    if (!edge.BuiltIn)
+                        HasCustomEdge[nonOverlapping ? 0 : i] = true;
+                }
+            for (var i = 0; i < Selectors.Length; i++) Selectors[i] = Selector.Create();
+            Caches = new EdgeCache[contours.Length][];
+            for (var i = 0; i < contours.Length; i++) Caches[i] = new EdgeCache[contours[i].Length];
+            Distances = new MultiDistance[contours.Length];
         }
     }
 
-    private static EdgePoint Seed(EdgeSegment edge, Vector2 p)
+    private static MultiDistance EvaluateMSDF(EdgeData[][] contours, int[] windings, Scratch scratch,
+        Vector2 p, bool nonOverlapping, bool useCache)
     {
-        if (edge == null)
-            return new EdgePoint { MinDistance = SignedDistance.Infinite };
-        var distance = edge.GetSignedDistance(p, out var param);
-        return new EdgePoint { MinDistance = distance, NearEdge = edge, NearParam = param };
-    }
-
-    private struct EdgePoint
-    {
-        public SignedDistance MinDistance;
-        public EdgeSegment NearEdge;
-        public double NearParam;
-    }
-
-    private static Color3 EvaluateMSDF(BoundedEdge[][] edges, int[] windings, Scratch scratch, Vector2 p, double range)
-    {
-        var contourSignedDistance = scratch.Distances;
-        var contourCount = contourSignedDistance.Length;
-        p += new Vector2(0.5f, 0.5f);
-
-        var sr = new EdgePoint
+        var selectors = scratch.Selectors;
+        for (var i = 0; i < selectors.Length; i++)
         {
-            MinDistance = new SignedDistance(-1e240, 1)
-        };
-        var sg = new EdgePoint
-        {
-            MinDistance = new SignedDistance(-1e240, 1)
-        };
-        var sb = new EdgePoint
-        {
-            MinDistance = new SignedDistance(-1e240, 1)
-        };
-
-        var d = Math.Abs(SignedDistance.Infinite.Distance);
-        var negDist = -SignedDistance.Infinite.Distance;
-        var posDist = SignedDistance.Infinite.Distance;
-        var winding = 0;
-
-        for (var i = 0; i < contourCount; i++)
-        {
-            // Previous-pixel winners give upper bounds before the first edge is
-            // visited. They are only bounds: selection still runs in original order.
-            var seedR = Seed(scratch.Red[i].NearEdge, p);
-            var seedG = scratch.Green[i].NearEdge == seedR.NearEdge ? seedR : Seed(scratch.Green[i].NearEdge, p);
-            var seedB = scratch.Blue[i].NearEdge == seedR.NearEdge ? seedR :
-                scratch.Blue[i].NearEdge == seedG.NearEdge ? seedG : Seed(scratch.Blue[i].NearEdge, p);
-            var r = new EdgePoint
-            {
-                MinDistance = new SignedDistance(-1e240, 1)
-            };
-            var g = new EdgePoint
-            {
-                MinDistance = new SignedDistance(-1e240, 1)
-            };
-            var b = new EdgePoint
-            {
-                MinDistance = new SignedDistance(-1e240, 1)
-            };
-
-            foreach (var bounded in edges[i])
-            {
-                var edge = bounded.Edge;
-                var limit = 0d;
-                if ((edge.Color & EdgeColor.Red) != 0)
-                    limit = Math.Max(limit, Math.Min(Math.Abs(r.MinDistance.Distance), Math.Abs(seedR.MinDistance.Distance)));
-                if ((edge.Color & EdgeColor.Green) != 0)
-                    limit = Math.Max(limit, Math.Min(Math.Abs(g.MinDistance.Distance), Math.Abs(seedG.MinDistance.Distance)));
-                if ((edge.Color & EdgeColor.Blue) != 0)
-                    limit = Math.Max(limit, Math.Min(Math.Abs(b.MinDistance.Distance), Math.Abs(seedB.MinDistance.Distance)));
-                if (bounded.CannotImprove(p, limit))
-                    continue;
-                SignedDistance distance;
-                double param;
-                if (edge == seedR.NearEdge)
-                    (distance, param) = (seedR.MinDistance, seedR.NearParam);
-                else if (edge == seedG.NearEdge)
-                    (distance, param) = (seedG.MinDistance, seedG.NearParam);
-                else if (edge == seedB.NearEdge)
-                    (distance, param) = (seedB.MinDistance, seedB.NearParam);
-                else
-                    distance = edge.GetSignedDistance(p, out param);
-                if ((edge.Color & EdgeColor.Red) == EdgeColor.Red && distance < r.MinDistance)
-                {
-                    r.MinDistance = distance;
-                    r.NearEdge = edge;
-                    r.NearParam = param;
-                }
-
-                if ((edge.Color & EdgeColor.Green) == EdgeColor.Green && distance < g.MinDistance)
-                {
-                    g.MinDistance = distance;
-                    g.NearEdge = edge;
-                    g.NearParam = param;
-                }
-
-                if ((edge.Color & EdgeColor.Blue) != EdgeColor.Blue || distance >= b.MinDistance)
-                {
-                    continue;
-                }
-
-                b.MinDistance = distance;
-                b.NearEdge = edge;
-                b.NearParam = param;
-            }
-            scratch.Red[i] = r;
-            scratch.Green[i] = g;
-            scratch.Blue[i] = b;
-
-            if (r.MinDistance < sr.MinDistance)
-            {
-                sr = r;
-            }
-
-            if (g.MinDistance < sg.MinDistance)
-            {
-                sg = g;
-            }
-
-            if (b.MinDistance < sb.MinDistance)
-            {
-                sb = b;
-            }
-
-            var medMinDistance =
-                Math.Abs(ExtraMath.Median(r.MinDistance.Distance, g.MinDistance.Distance, b.MinDistance.Distance));
-
-            if (medMinDistance < d)
-            {
-                d = medMinDistance;
-                winding = -windings[i];
-            }
-
-            r.NearEdge?.DistanceToPseudoDistance(ref r.MinDistance, p, r.NearParam);
-            g.NearEdge?.DistanceToPseudoDistance(ref g.MinDistance, p, g.NearParam);
-            b.NearEdge?.DistanceToPseudoDistance(ref b.MinDistance, p, b.NearParam);
-
-            medMinDistance = ExtraMath.Median(r.MinDistance.Distance, g.MinDistance.Distance, b.MinDistance.Distance);
-
-            contourSignedDistance[i].R = r.MinDistance.Distance;
-            contourSignedDistance[i].G = g.MinDistance.Distance;
-            contourSignedDistance[i].B = b.MinDistance.Distance;
-            contourSignedDistance[i].Median = medMinDistance;
-
-            if (windings[i] > 0 && medMinDistance >= 0 && Math.Abs(medMinDistance) < Math.Abs(posDist))
-            {
-                posDist = medMinDistance;
-            }
-
-            if (windings[i] < 0 && medMinDistance <= 0 && Math.Abs(medMinDistance) < Math.Abs(negDist))
-            {
-                negDist = medMinDistance;
-            }
+            if (scratch.HasCustomEdge[i]) selectors[i] = Selector.Create();
+            selectors[i].Reset(p);
         }
-
-        sr.NearEdge?.DistanceToPseudoDistance(ref sr.MinDistance, p, sr.NearParam);
-        sg.NearEdge?.DistanceToPseudoDistance(ref sg.MinDistance, p, sg.NearParam);
-        sb.NearEdge?.DistanceToPseudoDistance(ref sb.MinDistance, p, sb.NearParam);
-
-        var msd = new MultiDistance
+        for (var i = 0; i < contours.Length; i++)
         {
-            R = SignedDistance.Infinite.Distance,
-            G = SignedDistance.Infinite.Distance,
-            B = SignedDistance.Infinite.Distance,
-            Median = SignedDistance.Infinite.Distance
-        };
+            var edges = contours[i];
+            ref var selector = ref selectors[nonOverlapping ? 0 : i];
+            for (var j = 0; j < edges.Length; j++)
+                selector.Add(ref scratch.Caches[i][j], edges[j], useCache);
+        }
+        if (nonOverlapping) return selectors[0].Distance();
 
-        if (posDist >= 0 && Math.Abs(posDist) <= Math.Abs(negDist))
+        var shape = Selector.Create();
+        var inner = Selector.Create();
+        var outer = Selector.Create();
+        shape.Reset(p);
+        inner.Reset(p);
+        outer.Reset(p);
+        for (var i = 0; i < contours.Length; i++)
         {
-            msd.Median = SignedDistance.Infinite.Distance;
+            var distance = selectors[i].Distance();
+            scratch.Distances[i] = distance;
+            shape.Merge(selectors[i]);
+            if (windings[i] > 0 && distance.Median >= 0) inner.Merge(selectors[i]);
+            if (windings[i] < 0 && distance.Median <= 0) outer.Merge(selectors[i]);
+        }
+        var shapeDistance = shape.Distance();
+        var innerDistance = inner.Distance();
+        var outerDistance = outer.Distance();
+        var innerScalar = innerDistance.Median;
+        var outerScalar = outerDistance.Median;
+        MultiDistance result;
+        int winding;
+        if (innerScalar >= 0 && Math.Abs(innerScalar) <= Math.Abs(outerScalar))
+        {
+            result = innerDistance;
             winding = 1;
-            for (var i = 0; i < contourCount; i++)
-            {
-                if (windings[i] > 0 && contourSignedDistance[i].Median > msd.Median &&
-                    Math.Abs(contourSignedDistance[i].Median) < Math.Abs(negDist))
-                {
-                    msd = contourSignedDistance[i];
-                }
-            }
+            for (var i = 0; i < contours.Length; i++)
+                if (windings[i] > 0 && Math.Abs(scratch.Distances[i].Median) < Math.Abs(outerScalar) &&
+                    scratch.Distances[i].Median > result.Median) result = scratch.Distances[i];
         }
-        else if (negDist <= 0 && Math.Abs(negDist) <= Math.Abs(posDist))
+        else if (outerScalar <= 0 && Math.Abs(outerScalar) < Math.Abs(innerScalar))
         {
-            msd.Median = -SignedDistance.Infinite.Distance;
+            result = outerDistance;
             winding = -1;
-            for (var i = 0; i < contourCount; i++)
-            {
-                if (windings[i] < 0 && contourSignedDistance[i].Median < msd.Median &&
-                    Math.Abs(contourSignedDistance[i].Median) < Math.Abs(posDist))
-                {
-                    msd = contourSignedDistance[i];
-                }
-            }
+            for (var i = 0; i < contours.Length; i++)
+                if (windings[i] < 0 && Math.Abs(scratch.Distances[i].Median) < Math.Abs(innerScalar) &&
+                    scratch.Distances[i].Median < result.Median) result = scratch.Distances[i];
         }
+        else return shapeDistance;
 
-        for (var i = 0; i < contourCount; i++)
-        {
-            if (windings[i] != winding && Math.Abs(contourSignedDistance[i].Median) < Math.Abs(msd.Median))
-            {
-                msd = contourSignedDistance[i];
-            }
-        }
-
-        if (ExtraMath.Median(sr.MinDistance.Distance, sg.MinDistance.Distance, sb.MinDistance.Distance) != msd.Median)
-        {
-            return new Color3
-            (
-                (float)(msd.R / range) + 0.5f,
-                (float)(msd.G / range) + 0.5f,
-                (float)(msd.B / range) + 0.5f
-            );
-        }
-
-        msd.R = sr.MinDistance.Distance;
-        msd.G = sg.MinDistance.Distance;
-        msd.B = sb.MinDistance.Distance;
-
-        return new Color3((float)(msd.R / range) + 0.5f, (float)(msd.G / range) + 0.5f, (float)(msd.B / range) + 0.5f);
+        for (var i = 0; i < contours.Length; i++)
+            if (windings[i] != winding && scratch.Distances[i].Median * result.Median >= 0 &&
+                Math.Abs(scratch.Distances[i].Median) < Math.Abs(result.Median)) result = scratch.Distances[i];
+        return result.Median == shapeDistance.Median ? shapeDistance : result;
     }
 
     private static readonly EdgeColor[] _switchColors = { EdgeColor.Cyan, EdgeColor.Magenta, EdgeColor.Yellow };
